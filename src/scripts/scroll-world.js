@@ -26,6 +26,11 @@
        time constant (seconds, frame rate independent). Video, crossfades and
        copy all follow that one eased position, so seams stay frame matched.
        Jumps over two screens snap.
+     - priming: on phones each clip is primed (muted play→pause) as soon as it
+       is created, and any clip the browser refused to play is retried on every
+       touch. The original primed only on `loadeddata` or on the first touch, but
+       iOS loads no video data before play(), so `loadeddata` never fired and the
+       stills never gave way to the clips.
 
    USAGE
      mountScrollWorld(document.getElementById('world'), {
@@ -330,8 +335,11 @@ export function mountScrollWorld(container, config) {
         // painted — on iOS a seeked-but-never-played muted video stays blank, so
         // hiding the still on metadata alone would flash an empty scene.
         v.addEventListener('seeked', () => { s.el.classList.add('has-clip'); }, { once: true });
-        v.addEventListener('loadeddata', () => { try { v.pause(); } catch (e) {} if (userReady) primeVideo(v); });
+        // site: leave a clip that is being primed alone; primeVideo pauses it.
+        v.addEventListener('loadeddata', () => { if (!v._priming) { try { v.pause(); } catch (e) {} } });
         s.el.appendChild(v); s.video = v; s.hasClip = true;
+        // site: prime now. iOS loads nothing before play(), so waiting for loadeddata deadlocks.
+        primeVideo(v);
       }).catch(() => { s.loading = false; });
   }
 
@@ -419,23 +427,20 @@ export function mountScrollWorld(container, config) {
     requestAnimationFrame(raf);
   }
 
-  // iOS needs a user gesture before a muted video will decode/paint reliably. On the
-  // first touch we prime every loaded clip (muted play→pause) so the first seek is
-  // instant instead of showing a blank frame. `userReady` also makes freshly-loaded
-  // clips prime themselves (see loadClip).
-  let userReady = false;
+  // iOS loads and paints a muted video only after play(). Each clip is primed
+  // (muted play→pause) as soon as loadClip creates it, so the first seek shows a frame.
+  // site: a clip whose play() was refused (iOS Low Power Mode blocks it outside a
+  // gesture) stays unprimed and is retried on the next touch, so no clip is left stuck.
   function primeVideo(v) {
-    if (!isMobile() || !v) return;
-    try { const p = v.play(); if (p && p.then) p.then(() => { try { v.pause(); } catch (e) {} }).catch(() => {}); }
-    catch (e) {}
+    if (!isMobile() || !v || v._primed || v._priming) return;
+    v._priming = true;
+    const done = (ok) => { v._priming = false; if (ok) v._primed = true; try { v.pause(); } catch (e) {} };
+    try { const p = v.play(); if (p && p.then) p.then(() => done(true), () => done(false)); else done(true); }
+    catch (e) { done(false); }
   }
-  function onFirstGesture() {
-    if (userReady) return;
-    userReady = true;
-    SEGMENTS.forEach(s => primeVideo(s.video));
-  }
-  window.addEventListener('pointerdown', onFirstGesture, { once: true, passive: true });
-  window.addEventListener('touchstart', onFirstGesture, { once: true, passive: true });
+  function onGesture() { SEGMENTS.forEach(s => primeVideo(s.video)); }
+  ['pointerdown', 'touchstart', 'touchend', 'click'].forEach(type =>
+    window.addEventListener(type, onGesture, { passive: true }));
 
   // Particles are a per-frame cost we can't afford alongside video scrubbing on a phone.
   seedParticles(particles, reduce || coarse || config.atmosphere === false);
